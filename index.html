@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+    <script>hljs.highlightAll();</script>
+</head>
+
+<body>
+    <h1>Мы можем все остальное предоставить после одобрения заявки</h1>
+
+
+    <h2>Основной код на пайтон(сейчас переходим с python на Rust)</h2>
+    <pre><code class="language-javascript">
+import os
+import sys
+import time
+import json
+import tempfile
+import threading
+import signal
+import random
+import subprocess
+from collections import deque
+from urllib.parse import quote_plus
+
+import numpy as np
+import sounddevice as sd
+import librosa
+from scipy.io.wavfile import write as wav_write
+import requests
+import asyncio
+
+try:
+    import edge_tts
+except Exception:
+    edge_tts = None
+try:
+    import pyttsx3
+except Exception:
+    pyttsx3 = None
+
+
+from vosk import Model, KaldiRecognizer
+
+
+try:
+    from rapidfuzz import fuzz
+    _fuzz_ratio = lambda a, b: fuzz.token_set_ratio(a, b)
+except Exception:
+    try:
+        from fuzzywuzzy import fuzz as fw
+        _fuzz_ratio = lambda a, b: fw.token_set_ratio(a, b)
+    except Exception:
+        import difflib
+        _fuzz_ratio = lambda a, b: int(difflib.SequenceMatcher(None, a, b).ratio() * 100)
+
+import difflib as _difflib 
+class CommandHandler:
+    def __init__(self, commands_file="system_commands.json"):
+        self.commands_file = commands_file
+        self.commands = self.load_commands(commands_file)
+
+    def load_commands(self, path):
+
+        if not os.path.exists(path):
+            safe_print(f"[CommandHandler] Файл команд '{path}' не найден. Команды не загружены.")
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            normalized = {k.lower(): v for k, v in data.items()}
+            safe_print(f"[CommandHandler] Загружено {len(normalized)} команд(ы) из {path}")
+            return normalized
+        except Exception as e:
+            safe_print(f"[CommandHandler] Ошибка при загрузке '{path}': {e}")
+            return {}
+
+    def match_command(self, user_text):
+
+        if not self.commands:
+            return None, None
+        keys = list(self.commands.keys())
+        user_low = user_text.lower()
+        matches = _difflib.get_close_matches(user_low, keys, n=1, cutoff=0.6)
+        if matches:
+            key = matches[0]
+            return key, self.commands.get(key)
+        return None, None
+
+    def execute_command(self, user_text):
+        cmd_key, cmd_info = self.match_command(user_text)
+        if not cmd_info:
+            return False, f"❌ Команда не найдена: {user_text}"
+
+        cmd = cmd_info.get("cmd")
+        desc = cmd_info.get("desc", "")
+        confirm = bool(cmd_info.get("confirm", False))
+        admin = bool(cmd_info.get("admin", False))
+
+        safe_print(f"[CommandHandler] Выполняется команда: '{cmd_key}' → {desc}")
+
+        if confirm:
+            confirm_input = input("⚠️ Подтвердить выполнение команды? (y/n): ").strip().lower()
+            if confirm_input != "y":
+                return False, "❎ Команда отменена пользователем."
+
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.run(["cmd", "/c", cmd], check=False, shell=False)
+            else:
+                subprocess.run(cmd, shell=True, check=False)
+            return True, f"✅ Команда '{cmd_key}' выполнена успешно."
+        except Exception as e:
+            return False, f"⚠️ Ошибка при выполнении '{cmd_key}': {e}"
+
+SAMPLE_RATE = 16000
+CHANNELS = 1
+
+VOSK_MODEL_PATH = "models/vosk-model"           
+MISTRAL_URL = "http://localhost:11434/api/generate"
+
+RUSTPOTTER_CLI_PATH = "rustpotter-cli"  
+RUSTPOTTER_MODEL_PATH = "wakeword_model.rpw"
+
+RUSTPOTTER_POLL_INTERVAL = 0.6
+RUSTPOTTER_TEST_WINDOW = 1.6
+
+LISTEN_MAX_SECONDS = 20.0  
+SILENCE_SECONDS_FOR_END = 0.9 
+SILENCE_RMS_WINDOW = 0.25 
+
+RMS_GATE_THRESHOLD = 0.007 
+
+TTS_VOICE = "ru-RU-SvetlanaNeural"
+TTS_BACKEND = "silero" 
+
+READY_SOUND_FILE = "ready.wav"
+
+MEMORY_LONG_FILE = "memory_long.json"
+SESSION_FILE = "session_last.json"
+
+APP_PATHS = {
+    "spotify": r"C:\Users\%USERNAME%\AppData\Roaming\Spotify\Spotify.exe",
+    "steam": r"C:\Program Files (x86)\Steam\Steam.exe",
+    "epic": r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+    "minecraft": r"C:\Users\Public\Desktop\TLauncher.lnk",
+    "discord": r"C:\Users\%USERNAME%\AppData\Local\Discord\Update.exe --processStart Discord.exe",
+}
+
+COMMAND_SYNONYMS = {
+    "youtube": ["ютуб", "youtube", "youtube.com", "видео", "посмотреть видео", "ютубчик"],
+    "spotify": ["спотифай", "spotify", "музыка", "включи музыку", "плейлист"],
+    "steam": ["стим", "steam", "открой стим", "игры"],
+    "epic": ["эпик", "epic", "epic games"],
+    "discord": ["дискорд", "discord"],
+    "telegram": ["телеграм", "телега", "telegram"],
+    "vk": ["вк", "вконтакте"],
+    "browser": ["браузер", "хром", "chrome", "интернет"],
+    "google": ["гугл", "google", "погугли", "загугли"],
+    "notepad": ["блокнот", "notepad"],
+    "calculator": ["калькулятор", "calculator"],
+    "minecraft": ["майнкрафт", "minecraft", "tlauncher"],
+}
+
+GOOGLE_SYNONYMS = ["загугли", "погугли", "поищи", "найди", "поиск"]
+FUZZ_THRESHOLD = 66
+
+BAD_PATTERNS = [
+    r"(бляд|еба(ть|сь)|сука|нахуй)",
+]
+WITTY_REFUSALS = [
+    "Ммм… не могу помочь в этом. Предлагаю другую опцию.",
+    "Не уверен, что это хорошая идея. Может, музыку включим?",
+]
+
+SHUTDOWN_PHRASES = {"выход", "стоп", "выключись", "завершить", "выключи", "пока", "до свидания"}
+
+SHORT_MEMORY_MAX = 120
+short_memory = deque(maxlen=SHORT_MEMORY_MAX)
+
+def safe_print(*a, **k):
+    print(*a, **k)
+    sys.stdout.flush()
+
+def load_long_memory():
+    if os.path.exists(MEMORY_LONG_FILE):
+        try:
+            with open(MEMORY_LONG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    return []
+
+def save_long_memory(mem):
+    with open(MEMORY_LONG_FILE, "w", encoding="utf-8") as f:
+        json.dump(mem, f, ensure_ascii=False, indent=2)
+
+def add_long_memory_entry(entry_type, text):
+    mem = load_long_memory()
+    mem.append({"type": entry_type, "text": text, "ts": int(time.time())})
+    save_long_memory(mem)
+
+def add_to_short_memory(speaker, text):
+    short_memory.append({"ts": int(time.time()), "speaker": speaker, "text": text})
+
+playback_event = threading.Event()
+
+try:
+    import torch
+    import soundfile as sf
+except Exception:
+    torch = None
+    sf = None
+
+_SILERO_MODEL = None
+_SILERO_SAMPLE_RATE = 48000
+
+def _load_silero_once():
+    global _SILERO_MODEL, _SILERO_SAMPLE_RATE
+    if _SILERO_MODEL is not None:
+        return _SILERO_MODEL
+    if torch is None:
+        raise RuntimeError("Silero unavailable: torch or soundfile not installed.")
+    res = torch.hub.load(repo_or_dir='snakers4/silero-models',
+                          model='silero_tts',
+                          language='ru',
+                          speaker='v3_1_ru')
+    model = res[0] if isinstance(res, (list, tuple)) and len(res) > 0 else res
+    _SILERO_MODEL = model
+    _SILERO_SAMPLE_RATE = 48000
+    return _SILERO_MODEL
+
+def silero_tts_play(text, speaker='eugene'):
+    model = _load_silero_once()
+    audio = model.apply_tts(text=text, speaker=speaker, sample_rate=_SILERO_SAMPLE_RATE)
+    if hasattr(audio, "cpu"):
+        arr = audio.cpu().numpy()
+    else:
+        arr = np.asarray(audio)
+    try:
+        sf.write('output.wav', arr, _SILERO_SAMPLE_RATE)
+    except Exception:
+        wav_write('output.wav', _SILERO_SAMPLE_RATE, (np.clip(arr, -1, 1) * 32767).astype(np.int16))
+    try:
+        sd.stop()
+        sd.play(arr.astype('float32'), samplerate=_SILERO_SAMPLE_RATE)
+        sd.wait()
+    except Exception:
+        safe_print("Silero: output.wav created (playback failed).")
+
+def speak_text(text):
+    if not text:
+        return
+    safe_print("VION:", text)
+    playback_event.set()
+    try:
+        if TTS_BACKEND == "silero":
+            try:
+                silero_tts_play(text, speaker='eugene')
+                return
+            except Exception as e:
+                safe_print("Silero TTS error:", e)
+        if TTS_BACKEND == "edge" and edge_tts is not None:
+            tmp = None
+            try:
+                tmpf = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+                tmp = tmpf.name
+                tmpf.close()
+                try:
+                    asyncio.run(edge_tts.Communicate(text, TTS_VOICE).save(tmp))
+                except Exception:
+                    pass
+                try:
+                    import pygame
+                    pygame.mixer.init()
+                    pygame.mixer.music.load(tmp)
+                    pygame.mixer.music.play()
+                    while pygame.mixer.music.get_busy():
+                        time.sleep(0.05)
+                except Exception as e:
+                    safe_print("Playback error (pygame):", e)
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
+            return
+        if pyttsx3 is not None:
+            try:
+                engine = pyttsx3.init()
+                engine.setProperty('rate', 160)
+                engine.say(text)
+                engine.runAndWait()
+                return
+            except Exception as e:
+                safe_print("pyttsx3 failed:", e)
+        safe_print("[TTS unavailable] " + text)
+    finally:
+        playback_event.clear()
+
+def play_ready_sound(filename=READY_SOUND_FILE):
+    if not os.path.exists(filename):
+        safe_print(f"Ready sound not found: {filename}")
+        return
+    playback_event.set()
+    try:
+        try:
+            if sf is not None:
+                data, sr = sf.read(filename, dtype='float32')
+                if data.ndim > 1:
+                    data = data.mean(axis=1)
+                sd.stop()
+                sd.play(data.astype('float32'), samplerate=sr)
+                sd.wait()
+                return
+        except Exception as e:
+            safe_print("play_ready_sound: sf playback failed:", e)
+
+        try:
+            import pygame
+            pygame.mixer.init()
+            pygame.mixer.music.load(filename)
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy():
+                time.sleep(0.02)
+            try:
+                pygame.mixer.music.stop()
+                pygame.mixer.quit()
+            except Exception:
+                pass
+            return
+        except Exception as e:
+            safe_print("play_ready_sound: pygame playback failed:", e)
+
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.run(["powershell", "-c", f'(New-Object Media.SoundPlayer "{os.path.abspath(filename)}").PlaySync();'], check=False)
+            elif sys.platform.startswith("darwin"):
+                subprocess.run(["afplay", filename], check=False)
+            else:
+                subprocess.run(["aplay", filename], check=False)
+        except Exception as e:
+            safe_print("play_ready_sound: system player failed:", e)
+    finally:
+        playback_event.clear()
+
+_VOSK_MODEL_CACHE = None
+def _load_vosk_model(path):
+    global _VOSK_MODEL_CACHE
+    if _VOSK_MODEL_CACHE is None:
+        if not os.path.exists(path):
+            safe_print("VOSK model not found at", path)
+            return None
+        try:
+            _VOSK_MODEL_CACHE = Model(path)
+            safe_print("VOSK model loaded.")
+        except Exception as e:
+            safe_print("Failed to load VOSK model:", e)
+            _VOSK_MODEL_CACHE = None
+    return _VOSK_MODEL_CACHE
+
+def transcribe_vosk(waveform: np.ndarray, model_path=VOSK_MODEL_PATH):
+    model = _load_vosk_model(model_path)
+    if model is None:
+        return ""
+    try:
+        pcm16 = (np.clip(waveform, -1.0, 1.0) * 32767).astype(np.int16)
+        rec = KaldiRecognizer(model, SAMPLE_RATE)
+        rec.AcceptWaveform(pcm16.tobytes())
+        res = json.loads(rec.Result())
+        return res.get("text", "").strip()
+    except Exception as e:
+        safe_print("VOSK transcription error:", e)
+        return ""
+
+def get_mistral_response(user_input, system_prompt=None, few_shot=None, timeout=30):
+    system = system_prompt or ("Ты — VION, голосовой помощник в стиле Джарвиса. "
+                               "Отвечай живо, человечно, с лёгким юмором — не упоминай, что ты модель или программа.")
+    prompt = (few_shot or "") + "\nПользователь: " + user_input + "\nVION:"
+    try:
+        r = requests.post(MISTRAL_URL, json={"model":"mistral","system":system,"prompt":prompt,"stream":False}, timeout=timeout)
+        r.raise_for_status()
+        return r.json().get("response", "").strip()
+    except Exception as e:
+        safe_print("Mistral error:", e)
+        return ""
+
+def summarize_dialog(dialogue_text, timeout=25):
+    system = "Ты — VION. Суммируй кратко основные факты из диалога и дай одно предложение-резюме."
+    try:
+        r = requests.post(MISTRAL_URL, json={"model":"mistral","system":system,"prompt":dialogue_text,"stream":False}, timeout=timeout)
+        r.raise_for_status()
+        return r.json().get("response", "").strip()
+    except Exception as e:
+        safe_print("Mistral summary error:", e)
+        return ""
+
+def find_best_command_match(command):
+    cmd = command.lower()
+    best_key, best_score = None, 0
+    for key, variants in COMMAND_SYNONYMS.items():
+        for phrase in variants:
+            score = _fuzz_ratio(cmd, phrase)
+            if score > best_score:
+                best_score = score
+                best_key = key
+    if best_score >= FUZZ_THRESHOLD:
+        return best_key, best_score
+    return None, best_score
+
+def open_app_by_key(key):
+    path = APP_PATHS.get(key)
+    if not path:
+        return False, "no_path"
+    path = os.path.expandvars(path)
+    try:
+        if os.path.exists(path):
+            os.startfile(path)
+            return True, "launched"
+        else:
+            subprocess.Popen(path, shell=True)
+            return True, "launched"
+    except Exception as e:
+        return False, str(e)
+
+def open_url_for_key(key):
+    urls = {
+        "youtube": "https://youtube.com",
+        "telegram": "https://web.telegram.org",
+        "vk": "https://vk.com",
+        "browser": "https://google.com",
+        "discord": "https://discord.com",
+        "spotify": "https://open.spotify.com",
+        "google": "https://www.google.com",
+    }
+    url = urls.get(key)
+    if not url:
+        return False, None
+    try:
+        import webbrowser
+        webbrowser.open(url)
+        return True, url
+    except Exception as e:
+        return False, str(e)
+
+def perform_search(query):
+    try:
+        import webbrowser
+        q = quote_plus(query)
+        url = f"https://www.google.com/search?q={q}"
+        webbrowser.open(url)
+        return True, url
+    except Exception as e:
+        return False, str(e)
+
+
+command_handler = CommandHandler()
+
+def handle_command(user_text):
+    text = user_text.lower().strip()
+    for g in GOOGLE_SYNONYMS:
+        if text.startswith(g + " "):
+            query = text.split(" ", 1)[1].strip()
+            if not query:
+                return True, "Что гуглим?"
+            ok, info = perform_search(query)
+            return True, f"Гуглю «{query}» — смотри результаты в браузере." if ok else (True, "Не удалось открыть браузер, но я попытался.")
+
+    if text.startswith("открой ") or text.startswith("открыть "):
+        rest = text.split(" ", 1)[1].strip()
+        if not rest:
+            return True, "Что открыть?"
+        key, score = find_best_command_match(rest)
+        if key:
+            ok_app, info = open_app_by_key(key)
+            if ok_app:
+                return True, f"Открываю {rest}."
+            ok_url, url = open_url_for_key(key)
+            if ok_url:
+                return True, f"Открываю {rest} в браузере."
+        ok, info = perform_search(rest)
+        if ok:
+            return True, f"Не нашёл локальной программы, сделал поиск по «{rest}»."
+        return True, "Не получилось открыть, сделал поиск."
+
+    key, score = find_best_command_match(text)
+    if key:
+        ok_app, info = open_app_by_key(key)
+        if ok_app:
+            return True, f"Открываю {key}."
+        ok_url, url = open_url_for_key(key)
+        if ok_url:
+            return True, f"Открываю {key} в браузере."
+        ok_search, s = perform_search(text)
+        if ok_search:
+            return True, "Сделал поиск по запросу."
+        return True, "Попытался выполнить, но что-то пошло не так."
+
+    if "." in text and " " not in text:
+        url = text if text.startswith("http") else "https://" + text
+        ok, info = perform_search(url)
+        return True, f"Открываю {url}."
+
+    if any(w in text for w in ["открой", "запусти", "включи", "найди", "покажи"]):
+        ok, info = perform_search(text)
+        if ok:
+            return True, "Сделал поиск по запросу."
+
+    if command_handler and command_handler.commands:
+        matched_key, matched = command_handler.match_command(user_text)
+        if matched:
+            success, msg = command_handler.execute_command(user_text)
+            return True, msg
+
+    return False, ""
+
+import re
+BAD_REGEXES = [re.compile(p, re.IGNORECASE) for p in BAD_PATTERNS]
+
+def is_offensive(text):
+    t = text.lower()
+    for rx in BAD_REGEXES:
+        if rx.search(t):
+            return True
+    return False
+
+def postprocess_reply(raw_reply, user_utterance):
+    if is_offensive(user_utterance):
+        return random.choice(WITTY_REFUSALS)
+    if not raw_reply:
+        return ""
+    cleaned = re.sub(r"\bя\s+просто\s+модель\b", "я", raw_reply, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bя\s+программа\b", "я", cleaned, flags=re.IGNORECASE)
+    parts = re.split(r'(?<=[\.\!\?])\s+', cleaned)
+    if len(parts) > 2:
+        cleaned = " ".join(parts[:2])
+    return cleaned.strip()
+
+AUDIO_RING_SECONDS = 10.0
+_ring_lock = threading.Lock()
+_ring_buffer = np.zeros(0, dtype=np.float32)
+
+def append_to_ring(chunk: np.ndarray):
+    global _ring_buffer
+    with _ring_lock:
+        _ring_buffer = np.concatenate([_ring_buffer, chunk])
+        maxlen = int(SAMPLE_RATE * AUDIO_RING_SECONDS)
+        if len(_ring_buffer) > maxlen:
+            _ring_buffer = _ring_buffer[-maxlen:]
+
+def get_last_seconds(sec: float):
+    with _ring_lock:
+        need = int(sec * SAMPLE_RATE)
+        if len(_ring_buffer) == 0:
+            return np.zeros(0, dtype=np.float32)
+        return _ring_buffer[-need:] if need <= len(_ring_buffer) else _ring_buffer.copy()
+
+RECORDING_BUFFER = []
+RECORDING_LOCK = threading.Lock()
+RECORDING_FLAG = threading.Event()
+
+def audio_callback(indata, frames, time_info, status):
+    # Ignore mic while playback
+    if playback_event.is_set():
+        return
+    if status:
+        safe_print("Audio status:", status)
+    try:
+        mono = indata.mean(axis=1) if indata.ndim > 1 else indata
+    except Exception:
+        mono = indata
+    append_to_ring(mono.copy())
+    if RECORDING_FLAG.is_set():
+        with RECORDING_LOCK:
+            RECORDING_BUFFER.append(mono.copy())
+
+def rustpotter_test_chunk(chunk_waveform: np.ndarray, tmp_wav_path: str):
+    try:
+        pcm16 = (np.clip(chunk_waveform, -1.0, 1.0) * 32767).astype(np.int16)
+        wav_write(tmp_wav_path, SAMPLE_RATE, pcm16)
+    except Exception as e:
+        safe_print("Failed to write tmp wav for rustpotter:", e)
+        return False
+    cmd = [RUSTPOTTER_CLI_PATH, "test", "-t", "0.5", RUSTPOTTER_MODEL_PATH, tmp_wav_path]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4.0, text=True)
+        out = (p.stdout or "") + (p.stderr or "")
+        if "Wakeword detection" in out or "RustpotterDetection" in out or "detected" in out.lower():
+            safe_print("[rustpotter] detection output:", out.strip().splitlines()[-1] if out.strip() else out)
+            return True
+    except Exception as e:
+        safe_print("rustpotter-cli invocation failed:", e)
+    return False
+
+_rustpotter_thread = None
+_rustpotter_stop = threading.Event()
+def rustpotter_loop(on_detect_callback):
+    safe_print("Rustpotter loop started (polling).")
+    tmpdir = tempfile.mkdtemp(prefix="rp_")
+    tmpwav = os.path.join(tmpdir, "chunk.wav")
+    try:
+        while not _rustpotter_stop.is_set():
+            time.sleep(RUSTPOTTER_POLL_INTERVAL)
+            chunk = get_last_seconds(RUSTPOTTER_TEST_WINDOW)
+            if chunk is None or len(chunk) == 0:
+                continue
+            rms = float(np.sqrt(np.mean(chunk[-int(0.15*SAMPLE_RATE):]**2))) if len(chunk) >= int(0.15*SAMPLE_RATE) else float(np.sqrt(np.mean(chunk**2)))
+            if rms < RMS_GATE_THRESHOLD:
+                continue
+            detected = rustpotter_test_chunk(chunk, tmpwav)
+            if detected:
+                on_detect_callback()
+                time.sleep(1.0)
+    finally:
+        try:
+            if os.path.exists(tmpdir):
+                for f in os.listdir(tmpdir):
+                    try:
+                        os.remove(os.path.join(tmpdir, f))
+                    except Exception:
+                        pass
+                os.rmdir(tmpdir)
+        except Exception:
+            pass
+        safe_print("Rustpotter loop ended.")
+
+def extract_text_from_recent_audio(sec):
+    data = get_last_seconds(sec)
+    if data is None or data.size == 0:
+        return ""
+    return transcribe_vosk(data)
+def capture_command_via_silence(max_seconds=LISTEN_MAX_SECONDS, silence_seconds=SILENCE_SECONDS_FOR_END):
+
+    with RECORDING_LOCK:
+        RECORDING_BUFFER.clear()
+    RECORDING_FLAG.set()
+    start_t = time.time()
+    last_voice_time = time.time()
+    try:
+        while True:
+            time.sleep(0.08)
+            elapsed = time.time() - start_t
+            if elapsed > max_seconds:
+                safe_print("Max capture time reached.")
+                break
+            with RECORDING_LOCK:
+                if len(RECORDING_BUFFER) == 0:
+                    continue
+                all_samples = np.concatenate(RECORDING_BUFFER, axis=0)
+            n = int(SILENCE_RMS_WINDOW * SAMPLE_RATE)
+            if len(all_samples) < n:
+                continue
+            tail = all_samples[-n:]
+            rms = float(np.sqrt(np.mean(tail * tail)))
+            if rms >= RMS_GATE_THRESHOLD:
+                last_voice_time = time.time()
+            else:
+                if time.time() - last_voice_time >= silence_seconds:
+                    safe_print("Silence gap detected (end of utterance).")
+                    break
+    finally:
+        RECORDING_FLAG.clear()
+
+    with RECORDING_LOCK:
+        if len(RECORDING_BUFFER) == 0:
+            return np.zeros(0, dtype=np.float32)
+        wav = np.concatenate(RECORDING_BUFFER, axis=0)
+    maxlen = int(max_seconds * SAMPLE_RATE)
+    if wav.shape[0] > maxlen:
+        wav = wav[:maxlen]
+    return wav
+
+def process_user_command_and_respond(waveform):
+
+    if waveform.size == 0:
+        speak_text("Не расслышал, повтори, пожалуйста.")
+        return
+
+    user_text = transcribe_vosk(waveform).strip()
+    safe_print("Recognized (user):", repr(user_text))
+    if not user_text:
+        speak_text("Не удалось распознать речь.")
+        return
+
+    add_to_short_memory("user", user_text)
+
+    low_ut = user_text.lower()
+    if any(p in low_ut for p in SHUTDOWN_PHRASES):
+        speak_text("Хорошо, выхожу. Пока!")
+        try:
+            with open(SESSION_FILE, "w", encoding="utf-8") as sf:
+                json.dump(list(short_memory), sf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        safe_print("Shutdown requested via voice.")
+        os._exit(0)
+
+    if is_offensive(user_text):
+        reply = random.choice(WITTY_REFUSALS)
+        add_to_short_memory("vion", reply)
+        speak_text(reply)
+        return
+
+    handled, cmd_reply = handle_command(user_text)
+    if handled:
+        add_to_short_memory("vion", cmd_reply)
+        speak_text(cmd_reply)
+        return
+
+    context_items = list(short_memory)[-6:]
+    ctx_text = " ".join([f"{m['speaker']}: {m['text']}" for m in context_items if m.get("text")])
+    system_msg = ("Ты — VION, разговорный голосовой помощник в стиле Джарвиса."
+                  " Отвечай живо, человечно, с лёгким юмором.")
+    few_shot = ("Пользователь: как дела?\nVION: В порядке, спасибо, готов помочь. Чем займемся?\n\n")
+    prompt_payload = few_shot + (ctx_text + "\n" if ctx_text else "") + "Пользователь: " + user_text + "\nVION:"
+    reply_raw = get_mistral_response(prompt_payload, system_prompt=system_msg, few_shot=few_shot)
+    reply = postprocess_reply(reply_raw, user_text) if reply_raw else ""
+    if not reply:
+        reply = random.choice([
+            "Пока не могу полноценно ответить, но могу поискать информацию в интернете.",
+            "Может, переформулируешь вопрос? Я могу помочь с этим."
+        ])
+    add_to_short_memory("vion", reply)
+    speak_text(reply)
+
+def run():
+    safe_print("VION starting — init components...")
+    if not os.path.exists(VOSK_MODEL_PATH):
+        safe_print("WARNING: VOSK model not found at", VOSK_MODEL_PATH, "— transcription will fail.")
+
+    try:
+        stream = sd.InputStream(channels=CHANNELS, samplerate=SAMPLE_RATE, callback=audio_callback)
+        stream.start()
+    except Exception as e:
+        safe_print("Failed to open microphone:", e)
+        return
+
+    greet = "Привет, я VION. Скажи активационную фразу, и я выполню команду."
+    try:
+        speak_text(greet)
+    except Exception:
+        safe_print("Greeting TTS failed.")
+
+    interrupted = {"flag": False}
+    def on_signal(sig, frame):
+        interrupted["flag"] = True
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    passive_mode = "rustpotter"
+    if not shutil_which(RUSTPOTTER_CLI_PATH) or not os.path.exists(RUSTPOTTER_MODEL_PATH):
+        safe_print("rustpotter-cli or model not found — falling back to VOSK-driven wake detection.")
+        passive_mode = "vosk"
+
+    def on_rustpotter_detect():
+        safe_print("[WAKE] rustpotter detected wakeword -> playing ready sound & capturing command")
+        play_ready_sound()
+        wav = capture_command_via_silence()
+        process_user_command_and_respond(wav)
+
+    global _rustpotter_thread, _rustpotter_stop
+    _rustpotter_stop.clear()
+    if passive_mode == "rustpotter":
+        _rustpotter_thread = threading.Thread(target=rustpotter_loop, args=(on_rustpotter_detect,), daemon=True)
+        _rustpotter_thread.start()
+
+    safe_print("VION ready. Waiting for wakeword...")
+
+    try:
+        while True:
+            if interrupted["flag"]:
+                raise KeyboardInterrupt()
+
+            if passive_mode == "vosk":
+                time.sleep(0.5)
+                recent_text = extract_text_from_recent_audio(2.2) 
+                if not recent_text:
+                    continue
+                low = recent_text.lower()
+                if any(w in low for w in ["вион", "вийон", "вайон"]):
+                    safe_print("[WAKE] VOSK recognized wakeword in recent audio:", recent_text)
+                    play_ready_sound()
+                    wav = capture_command_via_silence(silence_seconds=1.0)
+                    process_user_command_and_respond(wav)
+            else:
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        safe_print("\nStopping VION... saving session.")
+        try:
+            with open(SESSION_FILE, "w", encoding="utf-8") as sf:
+                json.dump(list(short_memory), sf, ensure_ascii=False, indent=2)
+            safe_print(f"Session saved to {SESSION_FILE}")
+        except Exception as e:
+            safe_print("Error saving session:", e)
+    finally:
+        _rustpotter_stop.set()
+        try:
+            if _rustpotter_thread:
+                _rustpotter_thread.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            stream.stop(); stream.close()
+        except Exception:
+            pass
+        safe_print("Exit.")
+
+def shutil_which(name):
+    import shutil
+    return shutil.which(name)
+
+if __name__ == "__main__":
+    run()
+</code></pre>
+</body>
+
+</html>
